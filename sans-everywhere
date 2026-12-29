@@ -1,0 +1,86 @@
+#!/bin/bash
+# Use the Google Sans fonts across a Linux desktop, and put everything back when you change your mind.
+# Usage: sans-everywhere on [--replace] | off | status
+set -euo pipefail
+data=${XDG_DATA_HOME:-$HOME/.local/share}; config=${XDG_CONFIG_HOME:-$HOME/.config}; state=${XDG_STATE_HOME:-$HOME/.local/state}/sans-everywhere
+fonts=$data/fonts/sans-everywhere; conf=$config/fontconfig/conf.d/10-sans-everywhere.conf
+source_url=https://raw.githubusercontent.com/google/fonts/main/ofl
+files=(
+  'googlesans/GoogleSans[GRAD,opsz,wght].ttf' 'googlesans/GoogleSans-Italic[GRAD,opsz,wght].ttf' googlesans/OFL.txt
+  'googlesanscode/GoogleSansCode[wght].ttf' 'googlesanscode/GoogleSansCode-Italic[wght].ttf' googlesanscode/OFL.txt
+)
+# GNOME setting, font
+gnome=(
+  'org.gnome.desktop.interface font-name|Google Sans' 'org.gnome.desktop.interface document-font-name|Google Sans'
+  'org.gnome.desktop.interface monospace-font-name|Google Sans Code' 'org.gnome.desktop.wm.preferences titlebar-font|Google Sans Bold'
+)
+have_gnome() { command -v gsettings >/dev/null && gsettings get org.gnome.desktop.interface font-name >/dev/null 2>&1; }
+
+download() {
+  local f out
+  for f in "${files[@]}"; do
+    out=$fonts/$f; [ -s "$out" ] && continue
+    mkdir -p "$(dirname "$out")"; echo "Downloading ${f##*/}"
+    curl -fsSL --retry 2 -o "$out.part" "$source_url/$(sed 's/\[/%5B/g; s/\]/%5D/g; s/,/%2C/g' <<<"$f")"
+    case $f in *.ttf) [ "$(head -c4 "$out.part" | od -An -tx1 | tr -d ' ')" = 00010000 ] || { echo "Bad download: $f" >&2; rm -f "$out.part"; exit 1; };; esac
+    mv "$out.part" "$out"
+  done
+}
+
+rule() { # asked-for family, font to use
+  printf '  <match target="pattern">\n    <test name="family"><string>%s</string></test>\n    <edit name="family" mode="prepend" binding="strong"><string>%s</string></edit>\n  </match>\n' "$1" "$2"
+}
+
+write_conf() {
+  mkdir -p "$(dirname "$conf")"
+  { printf '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n<fontconfig>\n  <!-- Written by sans-everywhere -->\n'
+    local f
+    for f in sans-serif system-ui ui-sans-serif -apple-system; do rule "$f" 'Google Sans'; done
+    for f in monospace ui-monospace; do rule "$f" 'Google Sans Code'; done
+    if [ "$1" = replace ]; then
+      for f in Ubuntu 'Ubuntu Sans' Cantarell 'Adwaita Sans' Roboto 'Segoe UI' 'Helvetica Neue' Helvetica Arial; do rule "$f" 'Google Sans'; done
+      for f in 'Ubuntu Mono' 'Ubuntu Sans Mono' 'Adwaita Mono' 'Source Code Pro' 'Roboto Mono' Menlo Consolas; do rule "$f" 'Google Sans Code'; done
+    fi
+    echo '</fontconfig>'
+  } > "$conf"
+}
+
+on() {
+  local mode=normal entry key font old size
+  case ${1:-} in '') ;; --replace) mode=replace;; *) usage;; esac
+  download; write_conf "$mode"; fc-cache -f "$fonts"
+  mkdir -p "$state"
+  if have_gnome; then
+    # Remember the old fonts once, so running "on" twice does not lose them
+    [ -f "$state/gnome" ] || { for entry in "${gnome[@]}"; do key=${entry%|*}; printf '%s|%s\n' "$key" "$(gsettings get $key)"; done > "$state/gnome.part"; mv "$state/gnome.part" "$state/gnome"; }
+    for entry in "${gnome[@]}"; do
+      key=${entry%|*}; font=${entry#*|}; old=$(gsettings get $key); size=$(grep -oE '[0-9]+(\.[0-9]+)?' <<<"${old%\'}" | tail -1)
+      gsettings set $key "$font ${size:-11}"
+    done
+  fi
+  # Let Flatpak apps see the font rules
+  if command -v flatpak >/dev/null && [[ $(flatpak override --user --show 2>/dev/null) != *xdg-config/fontconfig* ]]; then
+    flatpak override --user --filesystem=xdg-config/fontconfig:ro && touch "$state/flatpak"
+  fi
+  echo "Done. Restart open apps to see the new font."
+}
+
+off() {
+  local key value
+  if [ -f "$state/gnome" ]; then
+    have_gnome || { echo "Cannot reach the GNOME settings to restore your fonts. Run this inside your desktop session." >&2; exit 1; }
+    while IFS="|" read -r key value; do gsettings set $key "$value" </dev/null; done < "$state/gnome"
+  fi
+  if [ -f "$state/flatpak" ]; then flatpak override --user --nofilesystem=xdg-config/fontconfig || true; fi
+  rm -f "$conf"; rm -rf "$fonts" "$state"; fc-cache -f
+  echo "Your previous fonts are back. Restart open apps to see them."
+}
+
+status() {
+  if [ -f "$conf" ]; then echo "On"; else echo "Off"; fi
+  local f; for f in sans-serif system-ui monospace Ubuntu Arial; do printf '%-11s -> %s\n' "$f" "$(fc-match -f '%{family[0]}' "$f")"; done
+  if have_gnome; then gsettings get org.gnome.desktop.interface font-name | sed 's/^/GNOME       -> /'; fi
+}
+
+usage() { sed -n '2,3s/^# //p' "$0" >&2; exit 2; }
+case ${1:-} in on) shift; on "$@";; off) off;; status) status;; *) usage;; esac
